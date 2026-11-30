@@ -13,6 +13,15 @@ else
 	always-y := $(dtbo-y)
 endif
 
+# Bookworm+: the firmware partition is /boot/firmware and /boot/config.txt is a
+# symlink to it. sed -i on the symlink would replace it with a regular file that
+# the firmware never reads, so edit the real file.
+ifeq ($(wildcard /boot/firmware/config.txt),)
+    BOOT_CONFIG := /boot/config.txt
+else
+    BOOT_CONFIG := /boot/firmware/config.txt
+endif
+
 all:
 	make -C /lib/modules/$(KERNELRELEASE)/build M=$(PWD) modules
 
@@ -32,7 +41,7 @@ install: tagtagtag-ears.ko tagtagtag-ears.dtbo
 	install -o root -m 644 tagtagtag-ears.ko /lib/modules/$(KERNELRELEASE)/kernel/input/misc/
 	depmod -a $(KERNELRELEASE)
 	install -o root -m 644 tagtagtag-ears.dtbo /boot/overlays/
-	sed /boot/config.txt -i -e "s/^#dtoverlay=tagtagtag-ears/dtoverlay=tagtagtag-ears/"
-	grep -q -E "^dtoverlay=tagtagtag-ears" /boot/config.txt || printf "dtoverlay=tagtagtag-ears\n" >> /boot/config.txt
+	sed $(BOOT_CONFIG) -i -e "s/^#dtoverlay=tagtagtag-ears/dtoverlay=tagtagtag-ears/"
+	grep -q -E "^dtoverlay=tagtagtag-ears" $(BOOT_CONFIG) || printf "dtoverlay=tagtagtag-ears\n" >> $(BOOT_CONFIG)
 
 .PHONY: all clean install

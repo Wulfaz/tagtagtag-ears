@@ -12,7 +12,7 @@ This adds:
 
     dtoverlay=tagtagtag-ears
 
-to /boot/config.txt
+to /boot/config.txt (/boot/firmware/config.txt on Bookworm and later)
 
     reboot
 
