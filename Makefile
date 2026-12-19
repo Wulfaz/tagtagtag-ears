@@ -23,10 +23,11 @@ else
 endif
 
 all:
-	make -C /lib/modules/$(KERNELRELEASE)/build M=$(PWD) modules
+	$(MAKE) -C /lib/modules/$(KERNELRELEASE)/build M=$(PWD) modules
 
-# Kernel 6.18 headers no longer build X.dtbo from X-overlay.dts: use dtc.
-ifeq ($(firstword $(subst ., ,$(KERNELRELEASE))),6)
+# Kernel 6.18 headers no longer build X.dtbo from X-overlay.dts: use dtc
+# (kernel 6 and later).
+ifeq ($(filter 4 5,$(firstword $(subst ., ,$(KERNELRELEASE)))),)
 all: tagtagtag-ears.dtbo
 
 tagtagtag-ears.dtbo: tagtagtag-ears-overlay.dts
@@ -34,7 +35,7 @@ tagtagtag-ears.dtbo: tagtagtag-ears-overlay.dts
 endif
 
 clean:
-	make -C /lib/modules/$(KERNELRELEASE)/build M=$(PWD) clean
+	$(MAKE) -C /lib/modules/$(KERNELRELEASE)/build M=$(PWD) clean
 
 install: tagtagtag-ears.ko tagtagtag-ears.dtbo
 	install -o root -m 755 -d /lib/modules/$(KERNELRELEASE)/kernel/input/misc/
@@ -42,6 +43,6 @@ install: tagtagtag-ears.ko tagtagtag-ears.dtbo
 	depmod -a $(KERNELRELEASE)
 	install -o root -m 644 tagtagtag-ears.dtbo /boot/overlays/
 	sed $(BOOT_CONFIG) -i -e "s/^#dtoverlay=tagtagtag-ears/dtoverlay=tagtagtag-ears/"
-	grep -q -E "^dtoverlay=tagtagtag-ears" $(BOOT_CONFIG) || printf "dtoverlay=tagtagtag-ears\n" >> $(BOOT_CONFIG)
+	grep -q -E "^dtoverlay=tagtagtag-ears" $(BOOT_CONFIG) || printf "[all]\ndtoverlay=tagtagtag-ears\n" >> $(BOOT_CONFIG)
 
 .PHONY: all clean install
