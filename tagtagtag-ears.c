@@ -59,6 +59,10 @@
 #define NUM_HOLES 17
 #define BROKEN_TIMEOUT_SECS 4
 #define EARS_OFFZERO 3
+// Position right after the gap (where detection ends).
+#define GAP_POSITION (NUM_HOLES - EARS_OFFZERO)
+// Detection gives up after two turns without finding the gap.
+#define MAX_DETECTING_HOLES (2 * NUM_HOLES)
 
 // Data structures
 
@@ -75,29 +79,32 @@ enum detecting_post_state_e {
     read_position,
 };
 
+// Plain ints, no bitfields: a signed 5-bit holes_count wrapped at 16, and an
+// unsigned 5-bit new_position truncated the command argument modulo 32.
 struct ear_state_testing {
-    int forward_position:6;         // 0-16
-    unsigned int holes_count:5;     // 0-16
+    int forward_position;           // 0-16
+    int holes_count;                // 0-17
     ktime_t last_hole_time;
     unsigned long hole_deltas[NUM_HOLES];
 };
 
 struct ear_state_detecting {
-    unsigned int new_position:5;    // 0-16
-    int direction:2;                // 1: forward, -1: backward
-    int holes_count:5;              // 0-17
+    int new_position;               // 0-16
+    int turns;                      // extra complete turns
+    int direction;                  // 1: forward, -1: backward
+    int holes_count;                // 0-MAX_DETECTING_HOLES
     enum detecting_post_state_e post_state;
     ktime_t last_hole_time;
 };
 
 struct ear_state_idle {
-    int position:6;         // -1 or 0-16
+    int position;           // -1 or 0-16
 };
 
 struct ear_state_running {
-    int position:6;         // -1 or 0-16
-    int direction:2;        // 1: forward, -1: backward
-    uint8_t count; // number of steps to run for
+    int position;           // -1 or 0-16
+    int direction;          // 1: forward, -1: backward
+    unsigned int count;     // number of steps to run for (up to 16 + 15 turns)
 };
 
 union ear_state {
@@ -118,9 +125,8 @@ struct tagtagtagear_data {
 	wait_queue_head_t write_wq;
     int read_result_available;
     char read_result;
-	char buffer[1];
-	int buffer_size:1;      // 0-1
-	int opened:1;           // 0-1
+    char pending_command;   // command waiting for its parameter, or 0
+    bool opened;
     enum ear_state_e state_e;
     union ear_state state;
 };
@@ -143,7 +149,8 @@ static void transition_to_testing(struct tagtagtagear_data *priv);
 static void transition_to_broken(struct tagtagtagear_data *priv);
 static void transition_to_idle(struct tagtagtagear_data *priv, int position);
 static void transition_to_running(struct tagtagtagear_data *priv, int position, int delta);
-static void transition_to_detecting(struct tagtagtagear_data *priv, enum detecting_post_state_e post_state, int direction, int new_position);
+static void transition_to_detecting(struct tagtagtagear_data *priv, enum detecting_post_state_e post_state, int direction, int new_position, int turns);
+static void give_up(struct tagtagtagear_data *priv);
 
 static void irq_handler_testing(struct tagtagtagear_data *priv);
 static void irq_handler_idle(struct tagtagtagear_data *priv);
@@ -199,11 +206,11 @@ static void tagtagtagear_broken_timer_cb(struct timer_list *t) {
     struct tagtagtagear_data *priv = timer_container_of(priv, t, broken_timer);
     stop_motors(priv);
     if (priv->state_e == testing) {
-        dev_err(priv->device, "timeout, declaring ear as broken");
+        dev_err(priv->device, "timeout, declaring ear as broken\n");
         transition_to_broken(priv);
     } else {
-        dev_err(priv->device, "timeout, giving up (position is thereupon unknown)");
-        transition_to_idle(priv, -1);
+        dev_err(priv->device, "timeout, giving up (position is thereupon unknown)\n");
+        give_up(priv);
     }
 }
 
@@ -224,6 +231,17 @@ static int position_add(int position, int increment) {
         result -= NUM_HOLES;
     }
     return result;
+}
+
+// The shortest move to a step count taken modulo NUM_HOLES: -8 to 8.
+static int minimal_move(int steps) {
+    while (steps > NUM_HOLES / 2) {
+        steps -= NUM_HOLES;
+    }
+    while (steps < -(NUM_HOLES / 2)) {
+        steps += NUM_HOLES;
+    }
+    return steps;
 }
 
 // Get position, setting it to unknown if gpio is high.
@@ -248,10 +266,12 @@ static void transition_to_testing(struct tagtagtagear_data *priv) {
     start_motors_forward(priv);
 }
 
+// Readers are woken up too: read() returns 0 (end of file) on a broken ear.
 static void transition_to_broken(struct tagtagtagear_data *priv) {
     priv->state_e = broken;
     memset(&priv->state, 0, sizeof(priv->state));
     wake_up_interruptible(&priv->write_wq);
+    wake_up_interruptible(&priv->read_wq);
 }
 
 static void transition_to_idle(struct tagtagtagear_data *priv, int position) {
@@ -259,6 +279,18 @@ static void transition_to_idle(struct tagtagtagear_data *priv, int position) {
     memset(&priv->state, 0, sizeof(priv->state));
     priv->state.idle.position = position;
     wake_up_interruptible(&priv->write_wq);
+}
+
+// Stops with an unknown position. A reader waiting for the answer of '!'
+// gets -1, instead of waiting forever.
+static void give_up(struct tagtagtagear_data *priv) {
+    stop_motors(priv);
+    if (priv->state_e == detecting && priv->state.detecting.post_state == read_position) {
+        priv->read_result_available = 1;
+        priv->read_result = -1;
+        wake_up_interruptible(&priv->read_wq);
+    }
+    transition_to_idle(priv, -1);
 }
 
 static void transition_to_running(struct tagtagtagear_data *priv, int position, int delta) {
@@ -284,13 +316,14 @@ static void transition_to_running(struct tagtagtagear_data *priv, int position, 
     }
 }
 
-static void transition_to_detecting(struct tagtagtagear_data *priv, enum detecting_post_state_e post_state, int direction, int new_position) {
+static void transition_to_detecting(struct tagtagtagear_data *priv, enum detecting_post_state_e post_state, int direction, int new_position, int turns) {
     int is_high = gpiod_get_value(priv->encoder_gpio);
     priv->state_e = detecting;
     memset(&priv->state, 0, sizeof(priv->state));
     priv->state.detecting.post_state = post_state;
     priv->state.detecting.direction = direction;
     priv->state.detecting.new_position = new_position;
+    priv->state.detecting.turns = turns;
     if (is_high) {
         priv->state.detecting.last_hole_time = 0;
     } else {
@@ -345,6 +378,9 @@ static void irq_handler_testing(struct tagtagtagear_data *priv) {
                 min = min(first_delta, second_delta);
                 max = min;
                 gap = max(first_delta, second_delta);
+                if (second_delta > first_delta) {
+                    gap_ix = 1;
+                }
                 for (ix = 2; ix < NUM_HOLES; ix++) {
                     unsigned long this_delta = priv->state.testing.hole_deltas[ix];
                     if (min > this_delta) {
@@ -443,15 +479,16 @@ static void irq_handler_running(struct tagtagtagear_data *priv) {
         stop_motors(priv);
         is_high = gpiod_get_value(priv->encoder_gpio);
         if (is_high) {
-            // Move backward.
+            // Inertia carried the ear past the hole: go back one hole, in
+            // the opposite direction. The next hole is counted again.
             priv->state.running.count = 1;
+            priv->state.running.direction = -priv->state.running.direction;
+            if (priv->state.running.position != -1) {
+                priv->state.running.position = position_add(priv->state.running.position, -priv->state.running.direction);
+            }
             if (priv->state.running.direction > 0) {
-                priv->state.running.direction = -1;
-                priv->state.running.position = position_add(priv->state.running.position, 1);
-                start_motors_backward(priv);
+                start_motors_forward(priv);
             } else {
-                priv->state.running.direction = 1;
-                priv->state.running.position = position_add(priv->state.running.position, -1);
                 start_motors_backward(priv);
             }
             reset_broken_timer(priv);
@@ -482,7 +519,13 @@ static void irq_handler_detecting(struct tagtagtagear_data *priv) {
     } else {
         unsigned long delta = (unsigned long) ktime_us_delta(now, priv->state.detecting.last_hole_time);
         priv->state.detecting.holes_count++;
-        if (delta > priv->detect_boundary_us) {
+        if (delta <= priv->detect_boundary_us && priv->state.detecting.holes_count > MAX_DETECTING_HOLES) {
+            // Two turns without the gap: the boundary measured at start does
+            // not fit this ear any more. Do not turn forever.
+            timer_delete_sync(&priv->broken_timer);
+            dev_err(priv->device, "gap not found after %d holes, giving up (position is thereupon unknown)\n", priv->state.detecting.holes_count);
+            give_up(priv);
+        } else if (delta > priv->detect_boundary_us) {
             // Found gap.
             // We are at -EARS_OFFZERO.
             int running_delta;
@@ -490,30 +533,22 @@ static void irq_handler_detecting(struct tagtagtagear_data *priv) {
                 // We moved priv->state.detecting.holes_count steps before reaching -EARS_OFFZERO
                 // Previous position (x) was such: x + priv->state.detecting.holes_count = NUM_HOLES-EARS_OFFZERO
                 // x = NUM_HOLES - priv->state.detecting.holes_count - EARS_OFFZERO
-                int previous_position = NUM_HOLES - priv->state.detecting.holes_count - EARS_OFFZERO;
-                if (previous_position < 0) {
+                int previous_position = GAP_POSITION - priv->state.detecting.holes_count;
+                while (previous_position < 0) {
                     previous_position += NUM_HOLES;
                 }
                 priv->read_result_available = 1;
                 priv->read_result = previous_position;
                 wake_up_interruptible(&priv->read_wq);
                 // To reach previous position, we need to move further previous_position + EARS_OFFZERO
-                running_delta = position_add(previous_position, EARS_OFFZERO);
+                running_delta = minimal_move(position_add(previous_position, EARS_OFFZERO));
             } else {
-                // To reach new_position, we need to move further new_position + EARS_OFFZERO
-                running_delta = position_add(priv->state.detecting.new_position, EARS_OFFZERO);
-                if (priv->state.detecting.direction < 0) {
-                    running_delta -= NUM_HOLES;
-                }
+                // To reach new_position, we need to move further new_position + EARS_OFFZERO,
+                // the shortest way, then the extra turns in the requested direction.
+                running_delta = minimal_move(position_add(priv->state.detecting.new_position, EARS_OFFZERO))
+                    + priv->state.detecting.direction * priv->state.detecting.turns * NUM_HOLES;
             }
-            // Minimize movement.
-            while (running_delta > 9) {
-                running_delta -= NUM_HOLES;
-            }
-            while (running_delta < -9) {
-                running_delta += NUM_HOLES;
-            }
-            transition_to_running(priv, NUM_HOLES - EARS_OFFZERO, running_delta);
+            transition_to_running(priv, GAP_POSITION, running_delta);
         } else {
             priv->state.detecting.last_hole_time = now;
             reset_broken_timer(priv);
@@ -628,32 +663,38 @@ static void move_backward(struct tagtagtagear_data *priv, unsigned char arg) {
     transition_to_running(priv, position, -arg);
 }
 
+// The argument of '>' and '<' is a position (arg % NUM_HOLES) and a number of
+// extra complete turns (arg / NUM_HOLES).
 static void goto_forward(struct tagtagtagear_data *priv, unsigned char arg) {
     int position = get_idle_position(priv);
+    int target = arg % NUM_HOLES;
+    int turns = arg / NUM_HOLES;
     priv->read_result = position;
     if (position == -1) {
-        transition_to_detecting(priv, goto_position, 1, arg);
+        transition_to_detecting(priv, goto_position, 1, target, turns);
     } else {
         // Always transition to running: if we overran, we will return.
-        int delta = arg - position;
+        int delta = target - position;
         if (delta < 0) {
             delta += NUM_HOLES;
         }
-        transition_to_running(priv, position, delta);
+        transition_to_running(priv, position, delta + turns * NUM_HOLES);
     }
 }
 
 static void goto_backward(struct tagtagtagear_data *priv, unsigned char arg) {
     int position = get_idle_position(priv);
+    int target = arg % NUM_HOLES;
+    int turns = arg / NUM_HOLES;
     priv->read_result = position;
     if (position == -1) {
-        transition_to_detecting(priv, goto_position, -1, arg);
+        transition_to_detecting(priv, goto_position, -1, target, turns);
     } else {
-        int delta = arg - position;
+        int delta = target - position;
         if (delta > 0) {
             delta -= NUM_HOLES;
         }
-        transition_to_running(priv, position, delta);
+        transition_to_running(priv, position, delta - turns * NUM_HOLES);
     }
 }
 
@@ -661,7 +702,7 @@ static void get_position(struct tagtagtagear_data *priv, int run_detection) {
     int position = get_idle_position(priv);
     if (position == -1) {
         if (run_detection) {
-            transition_to_detecting(priv, read_position, 1, 0);
+            transition_to_detecting(priv, read_position, 1, 0, 0);
         } else {
             priv->read_result_available = 1;
             priv->read_result = -1;
@@ -682,114 +723,117 @@ static int ear_open(struct inode *inode, struct file *file) {
     if (ear_data->opened) {
         return -EBUSY;
     }
-    ear_data->opened = 1;
+    ear_data->opened = true;
+    ear_data->pending_command = 0;
     return 0;
 }
 
 static int ear_release(struct inode *inode, struct file *file) {
     struct tagtagtagear_data *ear_data;
     ear_data = container_of(inode->i_cdev, struct tagtagtagear_data, cdev);
-    ear_data->opened = 0;
+    // A command half written by this client must not take the first byte
+    // of the next one as its parameter.
+    ear_data->pending_command = 0;
+    ear_data->opened = false;
     return 0;
 }
 
 static ssize_t ear_read(struct file *file, char __user *buffer, size_t len, loff_t *offset) {
     struct tagtagtagear_data *priv = (struct tagtagtagear_data *) file->private_data;
-    if (priv->state_e == broken) {
+    if (len == 0) {
         return 0;
     }
-    if (wait_event_interruptible(priv->read_wq, priv->read_result_available != 0)) {
+    if (wait_event_interruptible(priv->read_wq, priv->read_result_available != 0 || priv->state_e == broken)) {
         return -ERESTARTSYS;
     }
-    if (len <= 0) {
-        return 0;
+    if (!priv->read_result_available) {
+        return 0;  // broken: end of file
     }
-    if (priv->read_result_available) {
-        if (copy_to_user(buffer, &priv->read_result, 1)) {
-            return -EFAULT;
-        }
-        priv->read_result_available = 0;
-        return 1;
+    if (copy_to_user(buffer, &priv->read_result, 1)) {
+        return -EFAULT;
     }
-    return 0;
+    priv->read_result_available = 0;
+    return 1;
+}
+
+static bool takes_parameter(char command) {
+    return command == '+' || command == '-' || command == '>' || command == '<';
 }
 
 static ssize_t ear_write(struct file *file, const char __user *buffer, size_t len, loff_t *offset) {
     struct tagtagtagear_data *priv = (struct tagtagtagear_data *) file->private_data;
+    char command;
+    unsigned char parameter = 0;
+    size_t consumed;
+    if (len == 0) {
+        return 0;
+    }
     if (wait_event_interruptible(priv->write_wq, priv->state_e == broken || priv->state_e == idle)) {
         return -ERESTARTSYS;
     }
-    if (len <= 0) {
-        return 0;
-    }
     if (priv->state_e == broken) {
-        return -EFAULT;
+        return -EIO;
     }
-    if (priv->state_e == idle) {
-        // I need 1 or 2 bytes.
-        char kbuffer[2];
-        int kbuffer_size = 0;
-        int read = 0;
-        if (priv->buffer_size > 0) {
-            // Just missing parameter
-            kbuffer[0] = priv->buffer[0];
-            if (copy_from_user(kbuffer + 1, buffer, 1)) {
+    // A command is one byte, or two for the commands with a parameter; the
+    // parameter may come with the next write().
+    if (priv->pending_command) {
+        command = priv->pending_command;
+        if (copy_from_user(&parameter, buffer, 1)) {
+            return -EFAULT;
+        }
+        consumed = 1;
+    } else {
+        if (copy_from_user(&command, buffer, 1)) {
+            return -EFAULT;
+        }
+        consumed = 1;
+        if (takes_parameter(command)) {
+            if (len == 1) {
+                priv->pending_command = command;
+                *offset += 1;
+                return 1;
+            }
+            if (copy_from_user(&parameter, buffer + 1, 1)) {
                 return -EFAULT;
             }
-            kbuffer_size = 2;
-            read = 1;
-        } else {
-            if (copy_from_user(kbuffer, buffer, 1)) {
-                return -EFAULT;
-            }
-            read = 1;
-            if (kbuffer[0] == '+' || kbuffer[0] == '-' || kbuffer[0] == '>' || kbuffer[0] == '<') {
-                if (len == 1) {
-                    priv->buffer_size = 1;
-                    priv->buffer[0] = kbuffer[0];
-                    *offset += 1;
-                    return 1;
-                }
-                if (copy_from_user(kbuffer + 1, buffer + 1, 1)) {
-                    return -EFAULT;
-                }
-                read = 2;
-            }
+            consumed = 2;
         }
-        priv->buffer_size = 0;
-        switch (kbuffer[0]) {
-            case '.':
-                // NOP.
-                break;
-
-            case '+':
-                move_forward(priv, (unsigned char) kbuffer[1]);
-                break;
-
-            case '-':
-                move_backward(priv, (unsigned char) kbuffer[1]);
-                break;
-
-            case '>':
-                goto_forward(priv, (unsigned char) kbuffer[1]);
-                break;
-
-            case '<':
-                goto_backward(priv, (unsigned char) kbuffer[1]);
-                break;
-
-            case '?':
-                get_position(priv, 0);
-                break;
-
-            case '!':
-                get_position(priv, 1);
-                break;
-        }
-        *offset += read;
-        return read;
     }
-    return 0;
+    priv->pending_command = 0;
+    switch (command) {
+        case '.':
+            // NOP.
+            break;
+
+        case '+':
+            move_forward(priv, parameter);
+            break;
+
+        case '-':
+            move_backward(priv, parameter);
+            break;
+
+        case '>':
+            goto_forward(priv, parameter);
+            break;
+
+        case '<':
+            goto_backward(priv, parameter);
+            break;
+
+        case '?':
+            get_position(priv, 0);
+            break;
+
+        case '!':
+            get_position(priv, 1);
+            break;
+
+        default:
+            return -EINVAL;
+    }
+    *offset += consumed;
+    return consumed;
 }
 
 static unsigned int ear_poll(struct file *file, poll_table *wait) {
